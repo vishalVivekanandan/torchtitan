@@ -17,6 +17,8 @@ from torchtitan.components.optim.utils import (
     get_flat_optim_state_dict,
     init_optim_state,
 )
+from torchtitan.models.common.aux_loss import AuxLoss
+from torchtitan.models.common.moe import MoE, QuantileBalancedTopKRouter
 from torchtitan.tools.utils import device_module, device_type
 
 if TYPE_CHECKING:
@@ -68,6 +70,9 @@ class TorchFTOptimizersContainer(OptimizersContainer):
         # rank of a replica group, unlike the Manager's step after a recovery
         # that worked on some ranks only.
         self.step_committed = True
+        # Whether vote() has run for the current attempt and step() hasn't
+        # used its result yet.
+        self._voted = False
         # The learning rate of the first optimizer's first param group in the
         # last committed step, read right before the optimizer stepped, after
         # any recovery in should_commit() or start_quorum().
@@ -118,11 +123,41 @@ class TorchFTOptimizersContainer(OptimizersContainer):
         super().load_state_dict(state_dict)
         self.init_cache_state_dict()
 
+    def vote(self) -> bool:
+        """Vote on the current attempt before step(), so a voted-out attempt
+        can skip step() and with it the step pre- and post-hooks."""
+        assert self._quorum_manager is not None
+        # should_commit() votes, so it is called once per attempt.
+        self.step_committed = self._quorum_manager.should_commit()
+        self._voted = True
+        return self.step_committed
+
+    @torch.no_grad()
+    def discard_attempt(self) -> None:
+        """Clear what a voted-out attempt's forwards accumulated for the step
+        hooks it skipped, so its retry does not count them again."""
+        # Imported here: the Kimi model is not a dependency of TorchFT.
+        from torchtitan.models.kimi_k2_7.qk_clip import QKClipFlexInnerAttention
+
+        self._voted = False
+        for model_part in self.model_parts:
+            for module in model_part.modules():
+                if isinstance(module, MoE):
+                    module.router.tokens_per_expert_E.zero_()
+                    if isinstance(module.router, QuantileBalancedTopKRouter):
+                        module.router.quantile_balancer.required_bias_histogram_EB.zero_()
+                if isinstance(module, AuxLoss):
+                    module._reset_accumulators()
+                if isinstance(module, QKClipFlexInnerAttention):
+                    module.max_attention_logits_H.clear()
+
     def step(self, closure: Callable[[], float] | None = None) -> float | None:
         assert closure is None, "OptimizersContainer does not support closures"
-        if self._quorum_manager is not None:
-            # should_commit() votes, so it is called once per step.
+        if self._quorum_manager is not None and not self._voted:
+            # Direct callers that did not vote first. The hooks around this
+            # call run even if the vote fails.
             self.step_committed = self._quorum_manager.should_commit()
+        self._voted = False
         if not self.step_committed:
             return None
         self.step_lr = self.optimizers[0].param_groups[0]["lr"]
@@ -132,6 +167,7 @@ class TorchFTOptimizersContainer(OptimizersContainer):
         return None
 
     def zero_grad(self, set_to_none: bool = True) -> None:
+        self._voted = False
         if self._quorum_manager is not None:
             for hook in self._pre_quorum_hooks:
                 hook()
@@ -237,6 +273,12 @@ class TorchFTOptim(Optim):
             self._quorum_manager.report_error(
                 RuntimeError("Loss or gradient norm is not finite.")
             )
-        # should_commit() in the container step returns False after report_error.
-        self.optimizers.step()
+        # Vote before step(): PyTorch runs the step hooks (MoE load balancing,
+        # QK clip) around step() whatever it decides. should_commit() returns
+        # False after report_error, and the same on every rank of a replica
+        # group, so collectives inside the hooks stay matched.
+        if self.optimizers.vote():
+            self.optimizers.step()
+        else:
+            self.optimizers.discard_attempt()
         return grad_norm

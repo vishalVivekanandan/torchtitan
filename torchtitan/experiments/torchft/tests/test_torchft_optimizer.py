@@ -20,6 +20,7 @@ from unittest.mock import Mock, patch
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+import torch.nn as nn
 
 from tests.unit_tests.cpu.components.optim.test_optimizer_param_groups import (
     FakeMoEModel,
@@ -32,7 +33,14 @@ from torchtitan.experiments.torchft.optimizer import (
     TorchFTOptim,
     TorchFTOptimizersContainer,
 )
-from torchtitan.models.common.moe import register_moe_load_balancing_hook
+from torchtitan.models.common import HiMidLoLinear, Sigmoid
+from torchtitan.models.common.moe import (
+    BatchWiseLoadBalanceLoss,
+    MoE,
+    QuantileBalancedTopKRouter,
+    register_moe_load_balancing_hook,
+)
+from torchtitan.models.kimi_k2_7.qk_clip import QKClipFlexInnerAttention
 
 
 def _run_torchft_moe_load_balancing_step(rank, store_path):
@@ -191,3 +199,77 @@ class TestTorchFTNonFiniteStep(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "consecutive"):
             optim._update(torch.tensor(float("nan")))
         self.assertEqual(manager.report_error.call_count, 2 * limit)
+
+    def _run_attempts(self, attempts):
+        """Run one ``_update`` per (vote, layer-0 counts) attempt and return
+        the model. The counts are added, as a forward would."""
+        optim, manager = self._optim()
+        model = optim.optimizers.model_parts[0]
+        register_moe_load_balancing_hook(
+            optim.optimizers, [model], optim.parallelism_context
+        )
+        router = model.layers["0"].feed_forward.router
+        for layer in model.layers.values():
+            layer.feed_forward.router.tokens_per_expert_E.zero_()
+        for vote, counts in attempts:
+            manager.should_commit.return_value = vote
+            model.weight.grad = torch.ones_like(model.weight)
+            router.tokens_per_expert_E.add_(torch.tensor(counts))
+            optim._update(torch.tensor(1.0))
+            if not vote:
+                torch.testing.assert_close(
+                    router.tokens_per_expert_E, torch.tensor([0, 0])
+                )
+        self.assertEqual(manager.should_commit.call_count, len(attempts))
+        return model
+
+    def test_voted_out_step_skips_step_hooks(self):
+        """A voted-out step must not move the expert bias; its retry does."""
+        model = self._run_attempts(
+            [(False, [10, 0]), (False, [10, 0]), (True, [10, 0])]
+        )
+        torch.testing.assert_close(
+            model.layers["0"].feed_forward.expert_bias_E, torch.tensor([-0.1, 0.1])
+        )
+
+    def test_voted_out_step_discards_attempt_counts(self):
+        """The retry must not count the voted-out attempt's tokens."""
+        model = self._run_attempts([(False, [0, 30]), (True, [10, 0])])
+        torch.testing.assert_close(
+            model.layers["0"].feed_forward.expert_bias_E, torch.tensor([-0.1, 0.1])
+        )
+
+    def test_discard_attempt_clears_step_hook_accumulators(self):
+        """discard_attempt must reach every accumulator a skipped hook reads."""
+        moe = MoE.__new__(MoE)
+        nn.Module.__init__(moe)
+        moe.router = QuantileBalancedTopKRouter.Config(
+            num_experts=4,
+            top_k=2,
+            gate=HiMidLoLinear.Config(in_features=4, out_features=4, bias=False),
+            score_func=Sigmoid.Config(),
+            num_bins=10,
+            aux_loss=BatchWiseLoadBalanceLoss.Config(coeff=1e-3, num_experts=4),
+        ).build()
+        qk_clip_attention = QKClipFlexInnerAttention.Config().build()
+        model = nn.Module()
+        model.moe = moe
+        model.qk_clip_attention = qk_clip_attention
+        model.weight = nn.Parameter(torch.ones(1))
+        container = TorchFTOptimizersContainer.Config(
+            optimizers=[AdamW.Config(pattern=r".*", fused=False, lr=0.1)],
+        ).build(model_parts=[model])
+        router = moe.router
+        router.tokens_per_expert_E.fill_(5)
+        router.quantile_balancer.required_bias_histogram_EB.fill_(1)
+        router.aux_loss.instance_acc.fill_(3.0)
+        router.aux_loss._cumulative_expert_counts_E.fill_(7)
+        qk_clip_attention.max_attention_logits_H.append(torch.ones(2))
+
+        container.discard_attempt()
+
+        self.assertTrue(router.tokens_per_expert_E.eq(0).all())
+        self.assertTrue(router.quantile_balancer.required_bias_histogram_EB.eq(0).all())
+        self.assertTrue(router.aux_loss.instance_acc.eq(0).all())
+        self.assertTrue(router.aux_loss._cumulative_expert_counts_E.eq(0).all())
+        self.assertEqual(qk_clip_attention.max_attention_logits_H, [])
