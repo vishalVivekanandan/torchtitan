@@ -15,7 +15,7 @@ import torch.nn as nn
 from torchtitan.components import validator as validator_module
 from torchtitan.components.data import GrainDataLoader
 from torchtitan.components.data.types import TokenizedTrainingMicrobatch
-from torchtitan.components.loss import IGNORE_INDEX
+from torchtitan.components.loss import CrossEntropyLoss, IGNORE_INDEX
 from torchtitan.components.validator import Validator
 from torchtitan.models.flux import validator as flux_validator_module
 from torchtitan.models.flux.data import FluxTrainingMicrobatch
@@ -471,6 +471,71 @@ def test_pipeline_validator_does_not_keep_outputs(monkeypatch):
 
     validator.pp_schedule.eval.assert_called_once()
     assert validator.pp_schedule.eval.call_args.kwargs.get("return_outputs") is False
+
+
+@pytest.mark.parametrize("num_microbatches", [1, 3])
+def test_pipeline_validator_evaluates_partial_last_group(monkeypatch, num_microbatches):
+    # steps=-1 must consume the whole dataset when it ends mid-group: the last
+    # group is padded with microbatches that add no loss, metrics or tokens.
+    num_tokens, vocab_size = 2, 4
+
+    def microbatch(seed):
+        generator = torch.Generator().manual_seed(seed)
+        return TokenizedTrainingMicrobatch(
+            input=torch.randn(num_tokens, vocab_size, generator=generator),
+            labels=torch.randint(vocab_size, (num_tokens,), generator=generator),
+            positions=torch.zeros(1, num_tokens, dtype=torch.long),
+            padding_mask=torch.zeros(1, num_tokens, dtype=torch.bool),
+            loss_token_counts=torch.tensor(num_tokens),
+            routing_token_counts=torch.tensor([num_tokens]),
+        )
+
+    rows = [microbatch(seed) for seed in range(num_microbatches)]
+    last_labels = rows[-1].labels.clone()
+    validator = _generic_validator(_ClosableLoader(rows))
+    validator.config.steps = -1
+    validator.parallelism_context.pp_enabled = True
+    validator.parallelism = SimpleNamespace(num_pp_microbatches=2)
+    validator.pp_has_first_stage = True
+    validator.pp_has_last_stage = True
+    loss_fn = CrossEntropyLoss(CrossEntropyLoss.Config(z_loss_weight=0.1))
+    groups = []
+
+    def schedule_eval(*, arg_mbs, target_mbs, loss_kwarg_mbs, losses, **kwargs):
+        del kwargs
+        groups.append((arg_mbs, target_mbs))
+        for (inputs,), labels, loss_kwargs in zip(
+            arg_mbs, target_mbs, loss_kwarg_mbs, strict=True
+        ):
+            loss, metrics = loss_fn(inputs, labels)
+            # A min metric would see a pad's 0 if pads reached the metrics.
+            metrics["probe/min"] = labels.ne(IGNORE_INDEX).sum()
+            loss_kwargs["loss_metrics"].update(metrics)
+            losses.append(loss)
+
+    validator.pp_schedule = mock.Mock(eval=schedule_eval)
+    monkeypatch.setattr(validator_module.utils, "device_type", "cpu")
+    validator.validate([_EchoModel()], step=1)
+
+    real = [loss_fn(row.input, row.labels) for row in rows]
+    num_valid_tokens = num_tokens * num_microbatches
+    kwargs = validator.metrics_processor.log_validation.call_args.kwargs
+    assert kwargs["loss"] == pytest.approx(
+        sum(loss.item() for loss, _ in real) / num_valid_tokens
+    )
+    for key in ("ce_loss/mean", "z_loss/mean"):
+        assert kwargs["extra_metrics"][f"validation_metrics/{key}"] == pytest.approx(
+            sum(metrics[key].item() for _, metrics in real) / num_valid_tokens
+        )
+    assert kwargs["extra_metrics"]["validation_metrics/probe/min"] == num_tokens
+    assert validator.metrics_processor.ntokens_since_last_log == num_valid_tokens
+    assert len(groups) == (num_microbatches + 1) // 2
+    (real_inputs,), (pad_inputs,) = groups[-1][0]
+    real_labels, pad_labels = groups[-1][1]
+    assert (pad_labels == IGNORE_INDEX).all()
+    torch.testing.assert_close(real_labels, last_labels, rtol=0, atol=0)
+    torch.testing.assert_close(pad_inputs, real_inputs, rtol=0, atol=0)
+    assert pad_inputs is not real_inputs
 
 
 def _validator_from_init(

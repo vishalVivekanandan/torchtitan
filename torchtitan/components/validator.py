@@ -23,6 +23,7 @@ from torchtitan.components.data.text_datasets import DATASETS
 from torchtitan.components.data.types import TrainingMicrobatch
 from torchtitan.components.loss import (
     combine_loss_metrics,
+    IGNORE_INDEX,
     loss_metric_reduce_op,
     LossFunction,
 )
@@ -324,14 +325,15 @@ class Validator(BaseValidator):
             validation_iterator = iter(
                 iterate_and_close_dataloader(validation_dataloader)
             )
-            while True:
+            exhausted = False
+            while not exhausted:
                 # pyrefly: ignore [missing-attribute, unsupported-operation]
                 if self.config.steps != -1 and num_steps >= self.config.steps:
                     break
 
+                microbatch_group = []
+                local_loss_token_count = torch.zeros((), dtype=torch.int64)
                 try:
-                    microbatch_group = []
-                    local_loss_token_count = torch.zeros((), dtype=torch.int64)
                     for _ in range(num_pp_microbatches):
                         microbatch = next(validation_iterator)
                         local_loss_token_count.add_(
@@ -343,7 +345,23 @@ class Validator(BaseValidator):
                         input_dict = microbatch.to_input_dict(device_type)
                         microbatch_group.append(input_dict)
                 except StopIteration:
-                    break
+                    if not microbatch_group:
+                        break
+                    exhausted = True
+                # A pipeline schedule takes exactly num_pp_microbatches inputs,
+                # so pad a partial last group with copies of the last
+                # microbatch whose labels are all IGNORE_INDEX. Top-level
+                # tensors are cloned so graph capture cannot alias the real
+                # input; the nested loss_kwargs dict is shared, but the
+                # validator drops it.
+                num_real = len(microbatch_group)
+                for _ in range(num_pp_microbatches - num_real):
+                    pad = {
+                        key: value.clone() if isinstance(value, torch.Tensor) else value
+                        for key, value in microbatch_group[-1].items()
+                    }
+                    pad["labels"] = torch.full_like(pad["labels"], IGNORE_INDEX)
+                    microbatch_group.append(pad)
 
                 # All-reduce token count across DP ranks while keeping it on device.
                 local_loss_token_count = local_loss_token_count.to(device_type)
@@ -369,6 +387,7 @@ class Validator(BaseValidator):
                     evaluate = self._init_validate_fn(model_parts)
                 loss_sum, step_metrics = evaluate(prepared)
 
+                # The loss masks IGNORE_INDEX labels, so pads add 0 to loss_sum.
                 if accumulated_loss is None:
                     accumulated_loss = loss_sum.clone()
                 else:
@@ -377,7 +396,10 @@ class Validator(BaseValidator):
                 accumulated_metrics = combine_loss_metrics(
                     [
                         accumulated_metrics,
-                        *({k: v.clone() for k, v in m.items()} for m in step_metrics),
+                        *(
+                            {k: v.clone() for k, v in m.items()}
+                            for m in step_metrics[:num_real]
+                        ),
                     ]
                 )
                 total_global_valid_tokens.add_(global_valid_tokens)
