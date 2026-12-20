@@ -295,6 +295,25 @@ class Qwen3StateDictAdapterTest(unittest.TestCase):
         self.assertEqual(restored["lm_head.weight"].ndim, 2)
         model.load_state_dict(restored, strict=True)
 
+    def test_single_file_index_maps_to_shard_one(self) -> None:
+        build_config, max_context_length = QWEN3_MODEL_FLAVORS["debugmodel"]
+        config = build_config(
+            attn_backend="flex",
+            seq_len=max_context_length,
+            parallelism=ParallelismConfig(),
+        )
+        weight_map = {
+            "model.embed_tokens.weight": "model.safetensors",
+            "model.layers.0.self_attn.q_proj.weight": "model.safetensors",
+            "model.norm.weight": "model.safetensors",
+        }
+        with tempfile.TemporaryDirectory() as hf_assets_path:
+            with open(f"{hf_assets_path}/model.safetensors.index.json", "w") as f:
+                json.dump({"weight_map": weight_map}, f)
+            adapter = Qwen3StateDictAdapter(config, hf_assets_path=hf_assets_path)
+
+        self.assertEqual(adapter.fqn_to_index_mapping, {key: 1 for key in weight_map})
+
 
 class UnsupportedQuantizedKeysTest(unittest.TestCase):
     def test_adapters_without_quantized_loads_reject_quantized_layout(self) -> None:
