@@ -259,6 +259,10 @@ class TorchFTCheckpointManager(CheckpointManager):
     def _ft_save(self, step: int) -> None:
         begin = time.monotonic()
         self.maybe_wait_for_saving()
+        # Purge at the main checkpoint's cadence, not every step: a per-step
+        # purge would queue the same undeleted dirs again on every step.
+        if self._should_save(step):
+            self._purge_stale_ft_checkpoints(saving_step=step)
         checkpoint_id = self._create_checkpoint_id(step, folder=self._ft_folder())
         result = self.dcp_save(
             self.ft_states, checkpoint_id=checkpoint_id, async_mode=AsyncMode.ASYNC
@@ -268,6 +272,66 @@ class TorchFTCheckpointManager(CheckpointManager):
         assert isinstance(result, Future)
         self.save_future = result
         logger.info(f"Staging torchft checkpoint took {time.monotonic() - begin} secs.")
+
+    def _purge_stale_ft_checkpoints(self, *, saving_step: int) -> None:
+        """Delete per-replica checkpoints that neither retention nor resume needs.
+
+        Keeps the newest ``keep_latest_k - 1`` steps below ``saving_step`` (this
+        save fills the last slot) and, for each resumable main checkpoint at
+        step M > 0, the cursor that ``_ft_load(max_step=M)`` restores: the
+        newest resumable replica step at or before M. That also keeps the
+        cursor of every main checkpoint ``purge_exempt`` preserves. Save steps
+        above the newest main checkpoint are kept too: a replica can run ahead
+        of the checkpoint owner (e.g. semi-sync), whose main checkpoint for
+        those steps may not exist yet.
+        """
+        ft_folder = self._ft_folder()
+        # Not _should_purge(): that also requires checkpoint ownership, but
+        # every replica writes, and so purges, its own folder.
+        if not (
+            self.keep_latest_k > 0
+            and dist.get_rank() == 0
+            and self._storage.isdir(ft_folder)
+        ):
+            return
+
+        # Steps at or past saving_step are left alone, as in the base purge.
+        steps = sorted(
+            step
+            for dirname in self._storage.listdir(ft_folder)
+            if (step := self._parse_step(dirname)) is not None and step < saving_step
+        )
+        # Unlike the base purge, this window counts every step-N dir, not only
+        # complete ones. That is harmless: _ft_save awaits the previous save first.
+        keep = set(steps[max(0, len(steps) - (self.keep_latest_k - 1)) :])
+
+        newest_main_step = -1
+        if self._storage.isdir(self.folder):
+            for dirname in self._storage.listdir(self.folder):
+                main_step = self._parse_step(dirname)
+                if main_step is None or not self._is_resumable_checkpoint(
+                    filesystem.join(self.folder, dirname)
+                ):
+                    continue
+                newest_main_step = max(newest_main_step, main_step)
+                if main_step == 0:
+                    continue
+                for step in reversed([s for s in steps if s <= main_step]):
+                    if self._is_resumable_checkpoint(
+                        self._create_checkpoint_id(step, folder=ft_folder)
+                    ):
+                        keep.add(step)
+                        break
+        keep.update(
+            step
+            for step in steps
+            if step > newest_main_step and self._should_save(step)
+        )
+
+        for step in steps:
+            if step not in keep:
+                assert self.purge_thread is not None
+                self.purge_queue.put(self._create_checkpoint_id(step, folder=ft_folder))
 
     def _ft_load(self, max_step: int) -> None:
         step = self._find_load_step(folder=self._ft_folder(), max_step=max_step)

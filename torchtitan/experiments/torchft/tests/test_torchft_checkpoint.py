@@ -205,12 +205,14 @@ class TestFTCheckpointManager(unittest.TestCase):
         *,
         cursor_enabled: bool = True,
         exclude_from_loading: list[str] | None = None,
+        keep_latest_k: int = 0,
+        interval: int = 1,
     ) -> TorchFTCheckpointManager:
         config = TorchFTCheckpointManager.Config(
             async_mode="disabled",
             folder=self.test_folder,
-            interval=1,
-            keep_latest_k=0,
+            interval=interval,
+            keep_latest_k=keep_latest_k,
             last_save_model_only=False,
             export_dtype="float32",
             exclude_from_loading=exclude_from_loading or [],
@@ -267,6 +269,106 @@ class TestFTCheckpointManager(unittest.TestCase):
         self.assertIs(saved, False)
         full_save.assert_not_called()
         self.assertIs(should_purge, False)
+
+    def _remaining_replica_steps_after_ft_save(
+        self,
+        *,
+        participating_rank: int,
+        keep_latest_k: int,
+        main_steps: list[int],
+        replica_steps: list[int],
+        saving_step: int,
+        replica_steps_without_metadata: tuple[int, ...] = (),
+    ) -> list[int]:
+        # interval=5: steps 5, 10, 15, ... are save steps.
+        manager = self._manager(
+            participating_rank=participating_rank,
+            keep_latest_k=keep_latest_k,
+            interval=5,
+        )
+        ft_folder = manager._ft_folder()
+        for folder, steps in ((manager.folder, main_steps), (ft_folder, replica_steps)):
+            for step in steps:
+                checkpoint_id = manager._create_checkpoint_id(step, folder=folder)
+                os.makedirs(checkpoint_id)
+                if not (folder == ft_folder and step in replica_steps_without_metadata):
+                    open(os.path.join(checkpoint_id, ".metadata"), "w").close()
+
+        with (
+            mock.patch("torch.distributed.get_rank", return_value=0),
+            mock.patch.object(
+                dist_checkpoint, "async_save", side_effect=fake_async_save
+            ),
+        ):
+            manager._ft_save(saving_step)
+        # close() stops the purge thread after it drains the queued deletes.
+        manager.close()
+        remaining = [manager._parse_step(name) for name in os.listdir(ft_folder)]
+        shutil.rmtree(self.test_folder)
+        os.makedirs(self.test_folder)
+        return sorted(step for step in remaining if step is not None)
+
+    def test_ft_save_purges_replica_cursors_outside_retention(self):
+        # Every replica purges its own folder, not only the checkpoint owner.
+        # Besides the newest keep_latest_k - 1, keep the cursor that resuming
+        # from each main checkpoint loads, and anything at or past this save.
+        for participating_rank in (0, 1):
+            with self.subTest(participating_rank=participating_rank):
+                remaining = self._remaining_replica_steps_after_ft_save(
+                    participating_rank=participating_rank,
+                    keep_latest_k=2,
+                    main_steps=[5, 10],
+                    replica_steps=[*range(1, 15), 16],
+                    saving_step=15,
+                )
+                self.assertEqual(remaining, [5, 10, 14, 16])
+
+    def test_ft_save_keeps_newest_replica_cursor_before_main_checkpoint(self):
+        # The replica's step-10 save did not complete, so resuming from main
+        # step 10 loads its step-9 cursor.
+        remaining = self._remaining_replica_steps_after_ft_save(
+            participating_rank=0,
+            keep_latest_k=2,
+            main_steps=[10],
+            replica_steps=list(range(1, 15)),
+            replica_steps_without_metadata=(10,),
+            saving_step=15,
+        )
+        self.assertEqual(remaining, [9, 14])
+
+    def test_ft_save_keeps_replica_cursors_for_main_checkpoints_not_yet_written(
+        self,
+    ):
+        # A non-owner replica can run ahead of the checkpoint owner (semi-sync),
+        # so main step-10 may not exist yet; its cursor must survive.
+        remaining = self._remaining_replica_steps_after_ft_save(
+            participating_rank=1,
+            keep_latest_k=2,
+            main_steps=[5],
+            replica_steps=list(range(1, 15)),
+            saving_step=15,
+        )
+        self.assertEqual(remaining, [5, 10, 14])
+
+    def test_ft_save_purges_replica_cursors_only_at_save_steps(self):
+        remaining = self._remaining_replica_steps_after_ft_save(
+            participating_rank=0,
+            keep_latest_k=2,
+            main_steps=[5, 10],
+            replica_steps=list(range(1, 14)),
+            saving_step=14,
+        )
+        self.assertEqual(remaining, list(range(1, 14)))
+
+    def test_ft_save_keeps_all_replica_cursors_without_retention(self):
+        remaining = self._remaining_replica_steps_after_ft_save(
+            participating_rank=0,
+            keep_latest_k=0,
+            main_steps=[5, 10],
+            replica_steps=list(range(1, 15)),
+            saving_step=15,
+        )
+        self.assertEqual(remaining, list(range(1, 15)))
 
     def test_load_restores_ft_checkpoint_after_main_checkpoint(self):
         manager = self._manager(participating_rank=0)
