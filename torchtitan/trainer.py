@@ -517,6 +517,7 @@ class Trainer(Configurable):
         # Capture loaded step for relative_step calculation.
         # After checkpoint load, this is the restored number of completed updates.
         loaded_step = engine.num_completed_steps
+        last_saved_step = None
 
         logger.info(f"Training starts at step {engine.num_completed_steps + 1}")
 
@@ -532,11 +533,22 @@ class Trainer(Configurable):
                         self.train_step(data_iterator)
                     except DataloaderExhaustedError:
                         logger.warning("Ran out of data; last step was canceled.")
+                        # Skip a full final save of a step that already has one:
+                        # DCP would rewrite step-N in place (a crash corrupts
+                        # it) and torch_checkpointing would rename onto an
+                        # existing dir.
+                        if engine.num_completed_steps > loaded_step and not (
+                            last_saved_step == engine.num_completed_steps
+                            and config.checkpointer is not None
+                            and not config.checkpointer.last_save_model_only
+                        ):
+                            engine.save_checkpoint(last_step=True)
                         break
 
-                    engine.save_checkpoint(
+                    if engine.save_checkpoint(
                         last_step=(engine.num_completed_steps == config.training.steps)
-                    )
+                    ):
+                        last_saved_step = engine.num_completed_steps
 
                     if config.validator is not None and self.validator.should_validate(
                         engine.num_completed_steps

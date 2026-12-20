@@ -21,6 +21,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     with_comms,
 )
+from torchtitan.components.data.loader import DataloaderExhaustedError
 from torchtitan.components.data.types import (
     TokenizedTrainingMicrobatch,
     TrainingMicrobatch,
@@ -1006,6 +1007,94 @@ def test_train_passes_failure_to_profiler_close(failure_kind: str) -> None:
             Trainer.train(trainer)
         assert excinfo.value is failure
         memory_snapshot.close.assert_called_once_with(failure)
+
+
+@pytest.mark.parametrize(
+    (
+        "loaded_step",
+        "exhausted_on_call",
+        "saved_steps",
+        "checkpointer",
+        "expected_last_steps",
+    ),
+    [
+        # Steps 1 and 2 complete, then the data runs out: final save of step 2.
+        (0, 3, (), SimpleNamespace(last_save_model_only=True), [False, False, True]),
+        # No step completed in this run: nothing to save.
+        (0, 1, (), SimpleNamespace(last_save_model_only=True), []),
+        # Resumed at step 5, no step completed in this run: nothing to save.
+        (5, 1, (), SimpleNamespace(last_save_model_only=True), []),
+        # Step 2 already has a full checkpoint: do not rewrite it.
+        (0, 3, (2,), SimpleNamespace(last_save_model_only=False), [False, False]),
+        # Step 2 has a full checkpoint, but the final export is still missing.
+        (0, 3, (2,), SimpleNamespace(last_save_model_only=True), [False, False, True]),
+        # No checkpointer: the final save is a no-op and does not crash.
+        (0, 3, (), None, [False, False, True]),
+    ],
+)
+def test_train_saves_final_checkpoint_when_data_runs_out(
+    loaded_step: int,
+    exhausted_on_call: int,
+    saved_steps: tuple[int, ...],
+    checkpointer: SimpleNamespace | None,
+    expected_last_steps: list[bool],
+) -> None:
+    """train() writes the final save when the dataloader runs out early."""
+    last_steps = []
+
+    def save_checkpoint(*, last_step: bool = False) -> bool:
+        last_steps.append(last_step)
+        return checkpointer is not None and engine.num_completed_steps in saved_steps
+
+    num_calls = 0
+
+    def train_step(data_iterator) -> None:
+        nonlocal num_calls
+        num_calls += 1
+        if num_calls == exhausted_on_call:
+            raise DataloaderExhaustedError()
+        engine.num_completed_steps += 1
+
+    engine = SimpleNamespace(
+        num_completed_steps=0,
+        load_checkpoint=MagicMock(
+            side_effect=lambda: setattr(engine, "num_completed_steps", loaded_step)
+        ),
+        start_profiler=MagicMock(),
+        step_profiler=MagicMock(),
+        close_profiler=MagicMock(),
+        save_checkpoint=save_checkpoint,
+        parallelism_context=None,
+    )
+    trainer = cast(
+        Trainer,
+        SimpleNamespace(
+            config=SimpleNamespace(
+                training=SimpleNamespace(steps=10),
+                validator=None,
+                comm=SimpleNamespace(train_timeout_seconds=100),
+                checkpointer=checkpointer,
+            ),
+            engine=engine,
+            dataloader=object(),
+            metrics_processor=MagicMock(),
+            microbatch_generator=MagicMock(return_value=iter(())),
+            train_step=train_step,
+        ),
+    )
+    trainer.should_continue_training = partial(
+        Trainer.should_continue_training, trainer
+    )
+
+    with (
+        patch("torchtitan.trainer.dist_utils.set_pg_timeouts"),
+        patch("torchtitan.trainer.torch.distributed.get_rank", return_value=1),
+    ):
+        Trainer.train(trainer)
+
+    assert engine.num_completed_steps == loaded_step + exhausted_on_call - 1
+    assert last_steps == expected_last_steps
+    engine.close_profiler.assert_called_once_with()
 
 
 @pytest.fixture
